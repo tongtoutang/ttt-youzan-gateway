@@ -244,6 +244,28 @@ class DeliveryDispatcher:
 
             if not ok:
                 dead = attempts >= max_attempts
+                await conn.execute(
+                    """
+                    INSERT INTO gw.delivery_error_logs (
+                        delivery_id, event_id, event_key, event_type, msg_id, target_name,
+                        attempt, http_status, error_code, error_message, duration_ms,
+                        retryable, is_dead_letter, source
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'LIVE_DISPATCH')
+                    """,
+                    int(item["delivery_id"]),
+                    int(item["event_id"]),
+                    str(item["event_key"]),
+                    str(item["event_type"]),
+                    str(item["msg_id"]),
+                    str(item["target_name"]),
+                    attempts,
+                    http_status,
+                    err_code,
+                    err_msg or f"{err_code or 'DELIVERY_FAILED'}",
+                    dur_ms,
+                    not dead,
+                    dead,
+                )
                 kind = "dlq" if dead else "forward"
                 scope = "backfill" if item["is_backfill"] else "live"
                 await enqueue_alert_outbox(
@@ -257,7 +279,8 @@ class DeliveryDispatcher:
                         "event_id": item["event_id"], "event_type": item["event_type"],
                         "status": item["status"], "target": item["target_name"],
                         "is_backfill": item["is_backfill"], "http_status": http_status,
-                        "error_code": err_code, "duration_ms": dur_ms, "attempts": attempts,
+                        "error_code": err_code, "error_message": (err_msg or "")[:300],
+                        "duration_ms": dur_ms, "attempts": attempts,
                         "received_at": item["received_at"].timestamp(),
                         "next_retry_at": None if dead else next_at.timestamp(),
                     },

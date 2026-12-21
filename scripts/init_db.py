@@ -17,6 +17,7 @@ from gateway.db import normalize_pg_dsn  # noqa: E402
 EXPECTED_GW_TABLES: tuple[str, ...] = (
     "gw.events",
     "gw.deliveries",
+    "gw.delivery_error_logs",
     "gw.alert_outbox",
     "gw.ops_audit_logs",
     "gw.schema_migrations",

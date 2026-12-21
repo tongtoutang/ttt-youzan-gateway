@@ -259,6 +259,17 @@ async def internal_event_detail(
         deliveries = await conn.fetch(
             "SELECT * FROM gw.deliveries WHERE event_id = $1 ORDER BY delivery_id ASC", event_id
         )
+        err_rows = await conn.fetch(
+            """
+            SELECT log_id, delivery_id, target_name, attempt, http_status,
+                   error_code, error_message, duration_ms, retryable, is_dead_letter, created_at
+            FROM gw.delivery_error_logs
+            WHERE event_id = $1
+            ORDER BY created_at DESC, log_id DESC
+            LIMIT 50
+            """,
+            event_id,
+        )
 
     e2e_ms = None
     if row["received_at"] and row["completed_at"]:
@@ -266,17 +277,19 @@ async def internal_event_detail(
 
     err_logs = [
         {
-            "log_id": d["delivery_id"],
-            "stage": f"gateway->{d['target_name']}",
-            "error_code": d["last_error_code"],
-            "error_message": d["last_error_message"],
-            "retryable": d["status"] != "DEAD_LETTER",
-            "attempt": d["attempts"],
+            "log_id": r["log_id"],
+            "delivery_id": r["delivery_id"],
+            "stage": f"gateway->{r['target_name']}",
+            "error_code": r["error_code"],
+            "error_message": r["error_message"],
+            "http_status": r["http_status"],
+            "duration_ms": r["duration_ms"],
+            "retryable": bool(r["retryable"]),
+            "attempt": r["attempt"],
             "stage_timings": None,
-            "created_at": _iso(d["updated_at"]),
+            "created_at": _iso(r["created_at"]),
         }
-        for d in deliveries
-        if d["last_error_message"]
+        for r in err_rows
     ]
     deliv_list = [
         {
@@ -437,7 +450,12 @@ async def internal_list_errors(
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
     stage: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+    retryable: str | None = Query(default=None),
     reserve_no: str | None = Query(default=None),
+    msg_id: str | None = Query(default=None),
+    event_key: str | None = Query(default=None),
+    event_id: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
@@ -448,46 +466,68 @@ async def internal_list_errors(
         return err
 
     db: DatabasePool = request.app.state.db
-    clauses = ["d.last_error_message IS NOT NULL"]
+    clauses: list[str] = []
     args: list[Any] = []
 
     st_dt = _parse_dt(start_time)
     if st_dt:
         args.append(st_dt)
-        clauses.append(f"d.updated_at >= ${len(args)}")
+        clauses.append(f"l.created_at >= ${len(args)}")
     et_dt = _parse_dt(end_time)
     if et_dt:
         args.append(et_dt)
-        clauses.append(f"d.updated_at <= ${len(args)}")
+        clauses.append(f"l.created_at <= ${len(args)}")
     if stage and stage.strip():
         args.append(stage.strip().removeprefix("gateway->"))
-        clauses.append(f"d.target_name = ${len(args)}")
+        clauses.append(f"l.target_name = ${len(args)}")
+    if error_code and error_code.strip():
+        args.append(f"%{error_code.strip()}%")
+        clauses.append(f"l.error_code ILIKE ${len(args)}")
+    if retryable in ("true", "false"):
+        args.append(retryable == "true")
+        clauses.append(f"l.retryable = ${len(args)}")
     if reserve_no and reserve_no.strip():
         args.append(f"%{reserve_no.strip()}%")
         idx = len(args)
         clauses.append(f"(e.reserve_no ILIKE ${idx} OR e.biz_id ILIKE ${idx})")
+    if msg_id and msg_id.strip():
+        args.append(f"%{msg_id.strip()}%")
+        clauses.append(f"l.msg_id ILIKE ${len(args)}")
+    if event_key and event_key.strip():
+        args.append(f"%{event_key.strip()}%")
+        clauses.append(f"l.event_key ILIKE ${len(args)}")
+    if event_id and event_id.strip():
+        eid_clean = event_id.strip()
+        if eid_clean.isdigit():
+            args.append(int(eid_clean))
+            clauses.append(f"l.event_id = ${len(args)}")
+        else:
+            args.append(f"%{eid_clean}%")
+            clauses.append(f"l.event_key ILIKE ${len(args)}")
     if keyword and keyword.strip():
         args.append(f"%{keyword.strip()}%")
         idx = len(args)
-        clauses.append(f"(d.last_error_message ILIKE ${idx} OR d.msg_id ILIKE ${idx} OR e.biz_id ILIKE ${idx})")
+        clauses.append(
+            f"(l.error_message ILIKE ${idx} OR l.error_code ILIKE ${idx} OR l.msg_id ILIKE ${idx} OR l.event_key ILIKE ${idx} OR e.biz_id ILIKE ${idx})"
+        )
 
-    where_sql = "WHERE " + " AND ".join(clauses)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     offset = (page - 1) * page_size
 
     async with db.connection() as conn:
         total = int(
             await conn.fetchval(
-                f"SELECT COUNT(*) FROM gw.deliveries d JOIN gw.events e ON e.event_id = d.event_id {where_sql}",
+                f"SELECT COUNT(*) FROM gw.delivery_error_logs l JOIN gw.events e ON e.event_id = l.event_id {where_sql}",
                 *args,
             )
             or 0
         )
         st_rows = await conn.fetch(
             f"""
-            SELECT d.target_name, COUNT(*)::int AS cnt
-            FROM gw.deliveries d JOIN gw.events e ON e.event_id = d.event_id
+            SELECT l.target_name, COUNT(*)::int AS cnt
+            FROM gw.delivery_error_logs l JOIN gw.events e ON e.event_id = l.event_id
             {where_sql}
-            GROUP BY d.target_name
+            GROUP BY l.target_name
             """,
             *args,
         )
@@ -496,13 +536,14 @@ async def internal_list_errors(
 
         rows = await conn.fetch(
             f"""
-            SELECT d.delivery_id, d.event_id, d.event_key, d.msg_id, d.target_name,
-                   d.status, d.attempts, d.last_error_code, d.last_error_message,
-                   d.updated_at, e.reserve_no, e.biz_id, e.trace_id
-            FROM gw.deliveries d
-            JOIN gw.events e ON e.event_id = d.event_id
+            SELECT l.log_id, l.delivery_id, l.event_id, l.event_key, l.event_type, l.msg_id,
+                   l.target_name, l.attempt, l.http_status, l.error_code, l.error_message,
+                   l.duration_ms, l.retryable, l.is_dead_letter, l.source, l.created_at,
+                   e.reserve_no, e.biz_id, e.trace_id
+            FROM gw.delivery_error_logs l
+            JOIN gw.events e ON e.event_id = l.event_id
             {where_sql}
-            ORDER BY d.delivery_id DESC
+            ORDER BY l.created_at DESC, l.log_id DESC
             LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}
             """,
             *args,
@@ -512,20 +553,26 @@ async def internal_list_errors(
 
     items = [
         {
-            "log_id": r["delivery_id"],
+            "log_id": r["log_id"],
+            "delivery_id": r["delivery_id"],
             "event_id": r["event_id"],
             "event_key": r["event_key"],
+            "event_type": r["event_type"],
             "msg_id": r["msg_id"],
             "reserve_no": r["reserve_no"] or r["biz_id"],
             "ingress": "GATEWAY",
+            "source": "gateway",
             "stage": f"gateway->{r['target_name']}",
-            "error_code": r["last_error_code"],
-            "error_message": r["last_error_message"],
-            "retryable": r["status"] != "DEAD_LETTER",
-            "attempt": r["attempts"],
+            "error_code": r["error_code"],
+            "error_message": r["error_message"],
+            "http_status": r["http_status"],
+            "duration_ms": r["duration_ms"],
+            "retryable": bool(r["retryable"]),
+            "is_dead_letter": bool(r["is_dead_letter"]),
+            "attempt": r["attempt"],
             "stage_timings": None,
             "trace_id": r["trace_id"],
-            "created_at": _iso(r["updated_at"]),
+            "created_at": _iso(r["created_at"]),
         }
         for r in rows
     ]
@@ -551,10 +598,10 @@ async def internal_error_detail(
     async with db.connection() as conn:
         row = await conn.fetchrow(
             """
-            SELECT d.*, e.reserve_no, e.biz_id, e.trace_id, e.raw_body, e.decoded_msg, e.headers
-            FROM gw.deliveries d
-            JOIN gw.events e ON e.event_id = d.event_id
-            WHERE d.delivery_id = $1
+            SELECT l.*, e.reserve_no, e.biz_id, e.trace_id, e.raw_body, e.decoded_msg, e.headers
+            FROM gw.delivery_error_logs l
+            JOIN gw.events e ON e.event_id = l.event_id
+            WHERE l.log_id = $1
             """,
             log_id,
         )
@@ -565,19 +612,25 @@ async def internal_error_detail(
         {
             "code": 0,
             "data": {
-                "log_id": row["delivery_id"],
+                "log_id": row["log_id"],
+                "delivery_id": row["delivery_id"],
                 "event_id": row["event_id"],
                 "event_key": row["event_key"],
+                "event_type": row["event_type"],
                 "msg_id": row["msg_id"],
                 "reserve_no": row["reserve_no"] or row["biz_id"],
                 "ingress": "GATEWAY",
+                "source": "gateway",
                 "stage": f"gateway->{row['target_name']}",
-                "error_code": row["last_error_code"],
-                "error_message": row["last_error_message"],
-                "retryable": row["status"] != "DEAD_LETTER",
-                "attempt": row["attempts"],
+                "error_code": row["error_code"],
+                "error_message": row["error_message"],
+                "http_status": row["http_status"],
+                "duration_ms": row["duration_ms"],
+                "retryable": bool(row["retryable"]),
+                "is_dead_letter": bool(row["is_dead_letter"]),
+                "attempt": row["attempt"],
                 "trace_id": row["trace_id"],
-                "created_at": _iso(row["updated_at"]),
+                "created_at": _iso(row["created_at"]),
                 "stage_timings": None,
                 "raw_body": _parse_json(row["raw_body"]),
                 "decoded_msg": _parse_json(row["decoded_msg"]),
