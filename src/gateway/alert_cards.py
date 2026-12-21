@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -61,6 +62,23 @@ def problem(code, http):
             "RemoteProtocolError": "下游连接异常中断"}.get(code, "请求异常，未收到有效响应")
 
 
+def event_references(row):
+    """Never forward arbitrary biz_id (may be a member ID) or a raw payload."""
+    refs = []
+    fields = [("event_status", "业务状态", r"[A-Z0-9_]{1,64}"),
+              ("event_key", "事件 Key", r"evt_[a-zA-Z0-9_-]{1,60}"),
+              ("msg_id", "事件号 (msg_id)", r"[a-zA-Z0-9_.:-]{1,128}")]
+    if row.get("event_type") == "mei_open_trade":
+        fields.append(("order_no", "订单号", r"M[0-9]{6,63}"))
+    if row.get("event_type") in ("mei_open_reservation", "mei_open_trade"):
+        fields.append(("reserve_no", "预约号", r"R[0-9]{6,63}"))
+    for key, label, pattern in fields:
+        value = row.get(key)
+        if isinstance(value, str) and re.fullmatch(pattern, value):
+            refs.append(label + "  " + value)
+    return refs
+
+
 def outbox_card(row, payload):
     first, last = clock(row["first_seen_at"].timestamp()), clock(row["last_seen_at"].timestamp())
     details = ["首次异常  " + first, "最近异常  {}  ·  共 {} 次".format(last, row["occurrence_count"])]
@@ -78,11 +96,12 @@ def outbox_card(row, payload):
     details += [
         "路径  有赞网关 → " + target,
         "最近样本  事件 #{}  ·  投递 #{}".format(payload["event_id"], row["delivery_id"]),
+        *event_references(row),
         "事件接收  " + clock(payload.get("received_at")),
         "失败尝试  第 {} 次  ·  耗时 {} ms".format(payload["attempts"], payload.get("duration_ms", "未知")),
         "已进入死信队列" if dead else "计划重试  " + clock(payload.get("next_retry_at")),
     ]
-    action = "按事件 ID 查网关错误日志，修复后核对死信并补投。" if dead else "按事件 ID 查网关错误日志和下游服务状态，自动重试期间无需手工重放。"
+    action = "在事件日志按 Key 或事件号查投递记录，修复后核对死信并补投。" if dead else "在事件日志按 Key 或事件号查投递记录和下游服务状态，自动重试期间无需手工重放。"
     return card(title, reason + "。 " + impact, details, action, "red" if dead else "orange", row["env"])
 
 
@@ -94,6 +113,7 @@ def backlog_card(row, threshold, now):
         "最早入队  {}  ·  已等 {} 秒".format(clock(row["oldest"]), row["lag"]),
         "队列  未尝试 {}  ·  投递中 {}  ·  等待重试 {}".format(row["waiting"], row["sending"], row["retry"]),
         "最早事件  #{}  ·  {}  ·  已尝试 {} 次".format(row["event_id"], row["status"], row["attempts"]),
+        *event_references(row),
         "最近成功投递  " + clock(row["last_success"]),
         "历史补发未完成 {} 条，未计入实时积压".format(row["history"]),
     ]
@@ -101,4 +121,4 @@ def backlog_card(row, threshold, now):
         details.append("最早事件错误  " + problem(row["error"], row["http"]))
     return card("实时投递积压 · {} · {} 条".format(target, row["total"]),
                 "网关向{}投递超出 {} 秒阈值。{}".format(target, threshold, impact),
-                details, "检查网关 Worker、下游响应和补发占用情况，按事件 ID 核对投递记录。", now=now)
+                details, "检查网关 Worker、下游响应和补发占用情况，在事件日志按 Key 或事件号核对投递记录。", now=now)

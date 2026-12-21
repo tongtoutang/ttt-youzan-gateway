@@ -69,13 +69,20 @@ class AlertOutboxWorker:
         async with self._db.transaction() as conn:
             rows = await conn.fetch(
                 """
-                SELECT id, env, severity, delivery_id, payload, attempts, occurrence_count, first_seen_at, last_seen_at
-                FROM gw.alert_outbox
-                WHERE (status IN ('pending', 'retry') AND next_retry_at <= NOW())
-                   OR (status = 'sending' AND updated_at < NOW() - INTERVAL '2 minutes')
-                ORDER BY id ASC
+                SELECT a.id, a.env, a.severity, a.delivery_id, a.payload, a.attempts,
+                       a.occurrence_count, a.first_seen_at, a.last_seen_at,
+                       e.event_key, e.msg_id, e.event_type, e.reserve_no, e.status AS event_status,
+                       CASE WHEN e.event_type='mei_open_trade' THEN
+                         coalesce(e.decoded_msg->>'tid', e.decoded_msg->>'orderNo',
+                                  e.decoded_msg->>'order_no', e.biz_id) END AS order_no
+                FROM gw.alert_outbox a
+                LEFT JOIN gw.deliveries d ON d.delivery_id=a.delivery_id
+                LEFT JOIN gw.events e ON e.event_id=d.event_id
+                WHERE (a.status IN ('pending', 'retry') AND a.next_retry_at <= NOW())
+                   OR (a.status = 'sending' AND a.updated_at < NOW() - INTERVAL '2 minutes')
+                ORDER BY a.id ASC
                 LIMIT $1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF a SKIP LOCKED
                 """,
                 limit,
             )

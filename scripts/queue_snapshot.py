@@ -23,6 +23,10 @@ SELECT a.target_name AS target, a.total, a.waiting, a.sending, a.retry, a.arrive
        floor(extract(epoch FROM a.oldest))::bigint AS oldest,
        floor(extract(epoch FROM NOW()-a.oldest))::int AS lag,
        sample.event_id, sample.status, sample.attempts,
+       e.event_key, e.msg_id, e.event_type, e.reserve_no, e.status AS event_status,
+       CASE WHEN e.event_type='mei_open_trade' THEN
+         coalesce(e.decoded_msg->>'tid', e.decoded_msg->>'orderNo',
+                  e.decoded_msg->>'order_no', e.biz_id) END AS order_no,
        sample.last_error_code AS error, sample.last_http_status AS http,
        (SELECT floor(extract(epoch FROM max(delivered_at)))::bigint FROM gw.deliveries
         WHERE NOT is_backfill AND target_name=a.target_name AND status='DELIVERED') AS last_success,
@@ -34,6 +38,7 @@ CROSS JOIN LATERAL (
         AND NOT is_backfill AND status IN ('PENDING','DELIVERING','RETRY_WAIT')
     ORDER BY delivery_id LIMIT 1
 ) sample
+JOIN gw.events e ON e.event_id=sample.event_id
 """
 
 

@@ -84,8 +84,8 @@ def test_backlog_first_failure_dead_letter_and_retries_pg():
             disp = DeliveryDispatcher(db=pool, settings=cfg, routes=RouteRegistry.from_yaml(cfg), http=http)
             worker = AlertOutboxWorker(db=pool, settings=cfg, http=http)
             await conn.execute("""
-                INSERT INTO gw.events(event_key,event_type,msg_id,trace_id,raw_body_text,status)
-                VALUES ('evt_10','mei_open_reservation','m10','t','{}','GUEST_ARRIVED');
+                INSERT INTO gw.events(event_key,event_type,msg_id,trace_id,raw_body_text,status,reserve_no)
+                VALUES ('evt_10','mei_open_reservation','m10','t','{}','GUEST_ARRIVED','R20261217000001');
                 INSERT INTO gw.deliveries(event_id,event_key,event_type,msg_id,target_name,delivery_mode,target_url,created_at,max_attempts)
                 SELECT event_id,event_key,event_type,msg_id,'reservation-service','raw_passthrough',
                   'https://example.invalid/bad',NOW()-interval '90 seconds',2 FROM gw.events WHERE event_key='evt_10';
@@ -98,7 +98,8 @@ def test_backlog_first_failure_dead_letter_and_retries_pg():
             sample = report["queues"][0]
             assert sample["arrived"] == sample["waiting"] == sample["total"] == 1
             assert sample["history"] == 1
-            assert "实时投递积压" in str(backlog_card(sample, 60, 1))
+            for label in ("实时投递积压", "evt_10", "m10", "R20261217000001", "GUEST_ARRIVED"):
+                assert label in str(backlog_card(sample, 60, 1))
             assert await disp.process_batch(limit=1, lane="reservation") == 1
             assert await worker.flush_once() == 1
             assert await conn.fetchval("SELECT status FROM gw.alert_outbox ORDER BY id DESC LIMIT 1") == "retry"
@@ -106,6 +107,7 @@ def test_backlog_first_failure_dead_letter_and_retries_pg():
             assert await worker.flush_once() == 1
             assert "HTTP 503" in str(sent[-1]) and "计划重试" in str(sent[-1])
             assert "sensitive body" not in str(sent)
+            assert all(k in str(sent[-1]) for k in ("evt_10", "m10", "R20261217000001"))
             await conn.execute("UPDATE gw.deliveries SET next_retry_at=NOW() WHERE status='RETRY_WAIT'")
             assert await disp.process_batch(limit=1, lane="reservation") == 1
             assert await worker.flush_once() == 1
@@ -118,3 +120,17 @@ def test_backlog_first_failure_dead_letter_and_retries_pg():
         asyncio.run(run())
     finally:
         subprocess.run(["dropdb", name], check=True)
+
+def test_trade_card_search_keys_are_allowlisted():
+    now = datetime.now(timezone.utc)
+    row = dict(first_seen_at=now, last_seen_at=now, occurrence_count=1, env="prod", delivery_id=1,
+               event_type="mei_open_trade", severity="WARN", msg_id="m-123", event_key="evt_abc123",
+               order_no="M123456789", reserve_no="R123456789", event_status="PAID")
+    payload = dict(event_id=2, event_type="mei_open_trade", target="delivery-service", attempts=1,
+                   http_status=500, raw_body="PRIVATE")
+    text = str(outbox_card(row, payload))
+    assert all(k in text for k in ("订单号", "预约号", "M123456789", "R123456789", "m-123", "evt_abc123", "PAID"))
+    assert "PRIVATE" not in text
+    row.update(event_type="mei_open_member", msg_id="unsafe\nPRIVATE", biz_id="PRIVATE")
+    text = str(outbox_card(row, payload))
+    assert "PRIVATE" not in text and "M123456789" not in text and "R123456789" not in text
