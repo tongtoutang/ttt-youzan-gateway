@@ -113,6 +113,15 @@ def test_backlog_first_failure_dead_letter_and_retries_pg():
             assert await worker.flush_once() == 1
             assert "死信" in str(sent[-1]) and sent[-1]["card"]["header"]["template"] == "red"
             assert not (await snapshot(conn, 60))["queues"]
+            migration = (Path(__file__).resolve().parents[1] / "migrations/003_delivery_error_logs.sql").read_text()
+            assert await conn.fetchval("SELECT count(*) FROM gw.delivery_error_logs") == 2
+            await conn.execute(migration)
+            assert await conn.fetchval("SELECT count(*) FROM gw.delivery_error_logs") == 2
+            # Recreate a pre-migration database with only the delivery and alert samples.
+            await conn.execute("DROP TABLE gw.delivery_error_logs")
+            await conn.execute("DELETE FROM gw.schema_migrations WHERE version='003_delivery_error_logs'")
+            await conn.execute(migration)
+            assert await conn.fetchval("SELECT array_agg(attempt ORDER BY attempt) FROM gw.delivery_error_logs") == [1, 2]
         await pool.close()
 
     subprocess.run(["createdb", name], check=True)

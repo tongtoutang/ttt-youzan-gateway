@@ -50,6 +50,9 @@ SELECT
     'BACKFILL_DELIVERY', 'delivery:' || d.delivery_id::text, d.updated_at
 FROM gw.deliveries d
 WHERE d.last_error_message IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM gw.schema_migrations WHERE version='003_delivery_error_logs')
+  AND NOT EXISTS (SELECT 1 FROM gw.delivery_error_logs l
+                  WHERE l.delivery_id=d.delivery_id AND l.attempt=GREATEST(d.attempts,1))
 ON CONFLICT (source_ref) DO NOTHING;
 
 -- 2. 从 gw.alert_outbox 回填历史“首次失败后重试恢复”的投递告警样本（如 #102784 / 投递 #124328）
@@ -75,11 +78,16 @@ SELECT
     (a.severity <> 'CRITICAL'),
     (a.severity = 'CRITICAL'),
     'BACKFILL_ALERT',
-    'alert:' || a.id::text,
+    'alert:' || a.delivery_id::text || ':' || COALESCE(NULLIF(a.payload->>'attempts', '')::int, 1)::text,
     a.first_seen_at
 FROM gw.alert_outbox a
 JOIN gw.deliveries d ON d.delivery_id = a.delivery_id
 WHERE a.delivery_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM gw.schema_migrations WHERE version='003_delivery_error_logs')
+  AND NOT EXISTS (SELECT 1 FROM gw.delivery_error_logs l
+                  WHERE l.delivery_id=a.delivery_id
+                    AND l.attempt=COALESCE(NULLIF(a.payload->>'attempts', '')::int, 1))
+ORDER BY a.first_seen_at, a.id
 ON CONFLICT (source_ref) DO NOTHING;
 
 INSERT INTO gw.schema_migrations (version)
