@@ -251,3 +251,81 @@ def test_backfill_delivery_dry_run_and_enqueue():
     report = asyncio.run(backfill_delivery.run_backfill_delivery(enabled, batch_size=2, conn=batches))
     assert report["enqueued"] == batches.updated == 2
     assert batches.audited == 2
+
+
+def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    class _Conn:
+        async def fetch(self, sql: str, *args: Any):
+            return []
+
+        async def fetchval(self, sql: str, *args: Any):
+            return 0
+
+        async def execute(self, sql: str, *args: Any):
+            return "INSERT 0 1"
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]):
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeHttp:
+        def __init__(self, exc: Exception | None = None):
+            self.exc = exc
+            self.calls: list[tuple[str, dict[str, str]]] = []
+
+        async def get(self, url: str, headers: dict[str, str] | None = None, timeout: float = 3.5):
+            self.calls.append((url, headers or {}))
+            if self.exc:
+                raise self.exc
+            return _FakeResp({
+                "data": {
+                    "unlinked_orders_live": 0,
+                    "unlinked_orders_total": 74,
+                    "open_identity_conflicts": 2,
+                    "pending_reservation_refresh": 0,
+                    "pending_trade_refresh": 1,
+                    "merged_customers_24h": 167,
+                }
+            })
+
+    sent_alerts: list[dict[str, Any]] = []
+
+    async def _fake_alert(**kwargs: Any):
+        sent_alerts.append(kwargs)
+        return True
+
+    monkeypatch.setattr(archive_to_oss, "send_feishu_text_alert", _fake_alert)
+    settings = Settings(
+        gateway_branch="ci_test",
+        gateway_env="staging",
+        delivery_route_enabled=True,
+        delivery_target_url="http://127.0.0.1:8091/internal/v1/events/youzan",
+        delivery_gateway_token="gw-tok-test",
+        feishu_alert_webhook_test="https://open.feishu.cn/mock",
+    )
+    http_ok = _FakeHttp()
+    rep = asyncio.run(
+        archive_to_oss.run_archive(
+            settings, notify_feishu=True, output_dir=tmp_path, conn=_Conn(), http_client=http_ok
+        )
+    )
+    assert http_ok.calls[0][0] == "http://127.0.0.1:8091/internal/v1/events/daily-summary"
+    assert http_ok.calls[0][1]["X-Gateway-Token"] == "gw-tok-test"
+    assert rep["delivery_summary"]["merged_customers_24h"] == 167
+    assert any("交付业务: 实时未绑买家订单 0 笔" in ln and "24h归并重档 167" in ln for ln in sent_alerts[0]["lines"])
+
+    # 下游不可达时降级不报错
+    http_fail = _FakeHttp(exc=RuntimeError("conn refused"))
+    rep2 = asyncio.run(
+        archive_to_oss.run_archive(
+            settings, notify_feishu=True, output_dir=tmp_path, conn=_Conn(), http_client=http_fail
+        )
+    )
+    assert rep2["delivery_summary"] == {"error": "RuntimeError"}
+    assert any("摘要拉取暂不可用 (RuntimeError)" in ln for ln in sent_alerts[1]["lines"])

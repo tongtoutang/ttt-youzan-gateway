@@ -28,6 +28,47 @@ from gateway.alerter import send_feishu_text_alert  # noqa: E402
 from gateway.config import Settings, get_settings  # noqa: E402
 from gateway.db import normalize_pg_dsn, write_ops_audit  # noqa: E402
 from gateway.oss_client import GatewayOSSClient  # noqa: E402
+from gateway.routing import RouteRegistry  # noqa: E402
+
+
+async def fetch_delivery_daily_summary(
+    settings: Settings,
+    *,
+    http_client: Any | None = None,
+) -> dict[str, Any] | None:
+    """复用 delivery-service 路由与内网令牌拉取只读业务待核摘要，失败降级不影响归档主流程。"""
+    if not settings.delivery_route_enabled:
+        return None
+    rule = RouteRegistry.from_yaml(settings).get("delivery-service")
+    if rule and not rule.enabled:
+        return None
+    target_url = (rule.target_url if rule else settings.delivery_target_url) or ""
+    if not target_url:
+        return None
+    base = target_url.rstrip("/")
+    summary_url = (base[:-7] + "/daily-summary") if base.endswith("/youzan") else (base + "/daily-summary")
+    header_name = (rule.auth_header if rule and rule.auth_header else "X-Gateway-Token")
+    token = (
+        str(getattr(settings, rule.token_setting, "") or "")
+        if (rule and rule.token_setting)
+        else settings.delivery_gateway_token
+    )
+    if not token:
+        return {"error": "TOKEN_MISSING"}
+    try:
+        import httpx
+
+        if http_client is not None:
+            resp = await http_client.get(summary_url, headers={header_name: token}, timeout=3.5)
+        else:
+            async with httpx.AsyncClient(timeout=3.5, trust_env=False) as client:
+                resp = await client.get(summary_url, headers={header_name: token})
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return dict(data) if isinstance(data, dict) else {"error": "INVALID_RESPONSE"}
+    except Exception as exc:
+        return {"error": type(exc).__name__}
 
 
 async def run_archive(
@@ -40,6 +81,7 @@ async def run_archive(
     max_batches: int = 20,
     conn: Any | None = None,
     oss_client: GatewayOSSClient | None = None,
+    http_client: Any | None = None,
 ) -> dict[str, Any]:
     settings.validate_for_startup()
     oss = oss_client or GatewayOSSClient.from_settings(settings)
@@ -158,6 +200,7 @@ async def run_archive(
             if len(cold_audits) < eff_batch:
                 break
 
+        delivery_summary = await fetch_delivery_daily_summary(settings, http_client=http_client)
         report = {
             "generated_at": now.isoformat(),
             "env": settings.gateway_env,
@@ -176,6 +219,7 @@ async def run_archive(
             "archived_audits": archived_audits,
             "pruned_audits": pruned_audits,
             "oss_configured": oss.configured,
+            "delivery_summary": delivery_summary,
         }
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -192,14 +236,27 @@ async def run_archive(
         )
 
         if notify_feishu and settings.alert_webhook_url:
+            lines = [
+                f"热库总事件: {events_total} | 未处理死信: {open_dlq} | 积压: {pending_backlog}",
+                f"本次归档冷事件: {archived_events} ({event_batches}批, 清理 {pruned_events}) | 归档审计: {archived_audits} ({audit_batches}批, 清理 {pruned_audits})",
+            ]
+            if isinstance(delivery_summary, dict):
+                if "error" in delivery_summary:
+                    lines.append(f"交付业务: 摘要拉取暂不可用 ({delivery_summary['error']})")
+                else:
+                    lines.append(
+                        f"交付业务: 实时未绑买家订单 {delivery_summary.get('unlinked_orders_live', 0)} 笔"
+                        f" (历史遗留 {delivery_summary.get('unlinked_orders_total', 0)})"
+                        f" | 身份待核 {delivery_summary.get('open_identity_conflicts', 0)} 条"
+                        f" | 回查队列 预约 {delivery_summary.get('pending_reservation_refresh', 0)}"
+                        f" / 交易 {delivery_summary.get('pending_trade_refresh', 0)}"
+                        f" | 24h归并重档 {delivery_summary.get('merged_customers_24h', 0)}"
+                    )
             await send_feishu_text_alert(
                 webhook_url=settings.alert_webhook_url,
                 secret=settings.alert_webhook_secret,
                 title=f"[有赞网关日报 {day_str}] ({settings.gateway_env})",
-                lines=[
-                    f"热库总事件: {events_total} | 未处理死信: {open_dlq} | 积压: {pending_backlog}",
-                    f"本次归档冷事件: {archived_events} ({event_batches}批, 清理 {pruned_events}) | 归档审计: {archived_audits} ({audit_batches}批, 清理 {pruned_audits})",
-                ],
+                lines=lines,
             )
         return report
     finally:
