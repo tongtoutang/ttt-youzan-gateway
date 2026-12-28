@@ -1,6 +1,6 @@
 """网关内部运维查询与一键重放 API（100% 对齐 ttt-reservation-service /admin/events 前端契约）。
 
-安全约定：仅允许内网调用，强制校验 Header X-Internal-Token == gateway_internal_token。
+安全约定：仅允许内网调用，校验 X-Internal-Token。独立只读凭据限事件与错误列表。
 """
 from __future__ import annotations
 
@@ -57,8 +57,11 @@ def _parse_dt(raw: str | None) -> datetime | None:
         return None
 
 
-def _check_internal_token(request: Request, token: str | None) -> JSONResponse | None:
+def _check_internal_token(request: Request, token: str | None, *, evidence: bool = False) -> JSONResponse | None:
     cfg: Settings = request.app.state.settings
+    reader = getattr(cfg, "gateway_evidence_token", "")
+    if evidence and len(reader.strip()) >= 32 and token and hmac.compare_digest(token.encode(), reader.encode()):
+        return None
     expected = cfg.gateway_internal_token
     if not expected:
         return JSONResponse({"code": 503, "msg": "gateway_internal_token 未配置"}, status_code=503)
@@ -116,7 +119,7 @@ async def internal_list_events(
     page_size: int = Query(default=20, ge=1, le=200),
     x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
 ) -> JSONResponse:
-    err = _check_internal_token(request, x_internal_token)
+    err = _check_internal_token(request, x_internal_token, evidence=True)
     if err is not None:
         return err
 
@@ -483,7 +486,7 @@ async def internal_list_errors(
     page_size: int = Query(default=20, ge=1, le=200),
     x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
 ) -> JSONResponse:
-    err = _check_internal_token(request, x_internal_token)
+    err = _check_internal_token(request, x_internal_token, evidence=True)
     if err is not None:
         return err
 

@@ -329,3 +329,15 @@ def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, 
     )
     assert rep2["delivery_summary"] == {"error": "RuntimeError"}
     assert any("摘要拉取暂不可用 (RuntimeError)" in ln for ln in sent_alerts[1]["lines"])
+
+
+def test_evidence_key_is_not_an_operational_key():
+    from types import SimpleNamespace
+    from gateway.internal_api import _check_internal_token
+    cfg = SimpleNamespace(gateway_internal_token="ops", gateway_evidence_token="e"*64)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=cfg)))
+    assert _check_internal_token(req,"e"*64,evidence=True) is None
+    assert _check_internal_token(req,"e"*64).status_code == 401
+    assert _check_internal_token(req,"ops") is None
+    cfg.gateway_evidence_token = "short"
+    assert _check_internal_token(req,"short",evidence=True).status_code == 401

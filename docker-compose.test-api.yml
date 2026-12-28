@@ -1,3 +1,4 @@
 services:
   gateway-api:
     image: ${TEST_API_IMAGE:?set TEST_API_IMAGE}
+    env_file: [/opt/ttt-admin-gateway/evidence-test.env]
