@@ -80,6 +80,25 @@ def _map_overall_to_compat_status(overall: str) -> str:
     return mapping.get(overall, overall)
 
 
+async def _targets(conn, ids):
+    if not ids:
+        return {}
+    rows = await conn.fetch("""
+        SELECT event_id,delivery_id,target_name,delivery_mode,status,attempts,
+               last_http_status,delivered_at,next_retry_at,updated_at
+        FROM gw.deliveries WHERE event_id=ANY($1::bigint[])
+        ORDER BY event_id,delivery_id
+    """, ids)
+    groups = {}
+    for row in rows:
+        item = {k: row[k] for k in ("delivery_id","target_name","delivery_mode","status",
+                                   "attempts","last_http_status")}
+        for k in ("delivered_at","next_retry_at","updated_at"):
+            item[k] = _iso(row[k])
+        groups.setdefault(row["event_id"], []).append(item)
+    return groups
+
+
 @router.get("/events")
 async def internal_list_events(
     request: Request,
@@ -87,6 +106,7 @@ async def internal_list_events(
     end_time: str | None = Query(default=None),
     event_type: str | None = Query(default=None),
     processing_status: str | None = Query(default=None),
+    include_targets: bool = False,
     route_result: str | None = Query(default=None),
     status: str | None = Query(default=None),
     reserve_no: str | None = Query(default=None),
@@ -190,6 +210,7 @@ async def internal_list_events(
             offset,
         )
 
+        targets = await _targets(conn, [row["event_id"] for row in rows]) if include_targets else {}
     items = []
     for r in rows:
         e2e_ms = None
@@ -197,6 +218,7 @@ async def internal_list_events(
             e2e_ms = max(0, round((r["completed_at"] - r["received_at"]).total_seconds() * 1000))
         items.append(
             {
+                **({"deliveries": targets.get(r["event_id"], [])} if include_targets else {}),
                 "event_id": r["event_id"],
                 "event_key": r["event_key"],
                 "msg_id": r["msg_id"],

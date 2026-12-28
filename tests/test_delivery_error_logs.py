@@ -210,3 +210,22 @@ def test_failed_attempt_persists_after_retry_recovery_and_shows_in_internal_erro
     assert r_evt.status_code == 200
     assert len(r_evt.json()["data"]["error_logs"]) == 1
     assert r_evt.json()["data"]["error_logs"][0]["error_code"] == "HTTP_503"
+
+
+def test_target_timeline_one_query_and_no_raw_error():
+    from gateway.internal_api import _targets
+    class Ledger:
+        calls = 0
+        async def fetch(self, sql, ids):
+            self.calls += 1
+            assert ids == [10,11] and "last_error_message" not in sql
+            return [dict(event_id=10,delivery_id=i,target_name=name,delivery_mode="LIVE",
+                         status=status,attempts=i,last_http_status=200 if i==1 else 503,
+                         delivered_at=datetime.now(timezone.utc) if i==1 else None,
+                         next_retry_at=None,updated_at=None,last_error_message="private")
+                    for i,name,status in [(1,"reservation","DELIVERED"),(2,"delivery","RETRY_WAIT")]]
+    db = Ledger()
+    result = asyncio.run(_targets(db,[10,11]))
+    assert asyncio.run(_targets(db,[])) == {} and db.calls == 1
+    assert len(result[10]) == 2 and "private" not in str(result)
+    assert result[10][0]["delivered_at"] and result[10][1]["delivered_at"] is None
