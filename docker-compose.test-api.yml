@@ -1,0 +1,3 @@
+services:
+  gateway-api:
+    image: ${TEST_API_IMAGE:?set TEST_API_IMAGE}

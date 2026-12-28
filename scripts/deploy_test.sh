@@ -12,6 +12,26 @@ export GATEWAY_DOCKER_SUBNET="${GATEWAY_DOCKER_SUBNET:-10.88.11.0/24}"
 export DOCKER_BRIDGE_IP="${DOCKER_BRIDGE_IP:-$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || echo 172.17.0.1)}"
 COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.ecs.yml)
 
+# API-only release requires an already migrated staging stack.
+[[ "$COMPOSE_PROJECT_NAME" == "ttt-youzan-gateway-test" && "$GATEWAY_PORT" == "8071" ]] || exit 2
+if [[ "$#" == 1 && "$1" == "--api-only" ]]; then
+  [[ "$RELEASE_SHA" =~ ^[0-9a-f]{7,40}$ && -s config/secrets.yaml ]] || exit 2
+  export TEST_API_IMAGE="ttt-youzan-gateway:test-$RELEASE_SHA"
+  dc=(docker compose "${COMPOSE_FILES[@]}" -f docker-compose.test-api.yml)
+  "${dc[@]}" build gateway-api
+  "${dc[@]}" run --rm --no-deps gateway-api python scripts/preflight.py
+  "${dc[@]}" up -d --no-deps --no-build gateway-api
+  for i in $(seq 1 30); do
+    if curl -fsS --max-time 3 http://127.0.0.1:8071/health/ready >/dev/null 2>&1; then
+      echo "ready $TEST_API_IMAGE on 8071"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo 'TEST API readiness check failed' >&2
+  exit 1
+fi
+
 ACTION="deploy"
 for arg in "$@"; do
   case "$arg" in
