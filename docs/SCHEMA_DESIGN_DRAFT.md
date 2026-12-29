@@ -235,3 +235,18 @@ ORDER BY e.received_at DESC, d.target_name;
 - [历史迁移](../scripts/migrate_from_reservation.py)是一次性只读访问预约库的例外。保留或重建 `event_key`，来源为 `MIGRATED_RESERVATION`，任务映射为成功、死信或跳过，不能据此推断发生过实时 HTTP 请求。
 - [交付补发](../scripts/backfill_delivery.py)只补符合类型、非测试且缺交付任务的事件。`POST /internal/v1/events/{event_id}/replay` 按当前路由重置匹配任务，可能再次发送已成功的消息。两者均记录审计。
 - [归档脚本](../scripts/archive_to_oss.py)按保留期筛选 `DELIVERED / UNROUTED` 事件，清理会级联删除投递。审计按自身时间处理。排查旧单先确认热库覆盖范围。原文、解码内容、请求头与告警载荷可能含客户信息，日常排查优先使用上面的标识和状态列。
+
+### 测试环境补齐商品和门店事件
+
+有赞生产回调不会另投测试网关。需要复核时，可在同一台 ECS 上运行 [测试目录同步脚本](../scripts/sync_catalog_staging.sh)。脚本只读生产 `youzan_gateway` 已验签、已成功投递的原始商品与门店状态事件，仅传标准化业务字段，不复制请求头、原始请求、生产目标地址或凭据。测试网关按 `provider,event_type,msg_id` 去重，已存在的事件即使曾失败也不会被重置。该脚本按需运行，不建立持续跨环境转发。
+
+1. 运行 `bash scripts/sync_catalog_staging.sh`。测试交付服务在事务内试跑当前差异，最后回滚。核对商品变更数、无明细通知数、门店状态更新数及批次摘要。
+2. 运行 `bash scripts/sync_catalog_staging.sh --apply <批次摘要>`。差异变化会终止。仅在测试网关创建来源为 `PROD_CATALOG_SYNC` 的事件与补发任务，目标锁定本机 8091，沿用测试 worker 的鉴权和投递逻辑。先确认测试 worker 和交付实例正常。
+3. 按下方查询核对实际投递，再用商品编号关联 `delivery_test.core.catalog_items.yz_item_id` 和 `core.booking_offers.item_id`。回调不一定包含商品详情，只有符合预约筛选条件的在售规格才会进入预约列表。门店状态事件只更新已存在的非测试门店，不能用于新建门店或导入整份门店资料。试跑返回零差异只说明没有待新增事件，仍需单独核对投递状态。
+
+```sql
+SELECT e.event_type, d.status, d.last_http_status, count(*)
+FROM gw.events e JOIN gw.deliveries d USING(event_id)
+WHERE e.source='PROD_CATALOG_SYNC'
+GROUP BY 1,2,3;
+```
