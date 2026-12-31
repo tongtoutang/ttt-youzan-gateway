@@ -244,12 +244,17 @@ async def run_archive(
                 if "error" in delivery_summary:
                     lines.append(f"交付业务: 摘要拉取暂不可用 ({delivery_summary['error']})")
                 else:
+                    total = delivery_summary.get("unlinked_orders_total")
+                    live = delivery_summary.get("unlinked_orders_live")
+                    counts = "未绑订单统计不可用"
+                    if isinstance(total, int) and isinstance(live, int) and 0 <= live <= total:
+                        counts = f"有买家标识但未绑定共 {total} 笔（按建档时间，接入起点起 {live}，此前 {total-live}）"
                     lines.append(
-                        f"交付业务: 实时未绑买家订单 {delivery_summary.get('unlinked_orders_live', 0)} 笔"
-                        f" (历史遗留 {delivery_summary.get('unlinked_orders_total', 0)})"
-                        f" | 身份待核 {delivery_summary.get('open_identity_conflicts', 0)} 条"
+                        f"交付业务（当前存量）: {counts}"
+                        f" | 跨业务身份待核 {delivery_summary.get('open_identity_conflicts', 0)} 条"
                         f" | 回查队列 预约 {delivery_summary.get('pending_reservation_refresh', 0)}"
                         f" / 交易 {delivery_summary.get('pending_trade_refresh', 0)}"
+                        f" / 交易重试耗尽 {delivery_summary.get('exhausted_trade_refresh', 0)}"
                         f" | 24h归并重档 {delivery_summary.get('merged_customers_24h', 0)}"
                     )
             await send_feishu_text_alert(

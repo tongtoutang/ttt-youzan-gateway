@@ -285,7 +285,7 @@ def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, 
                 raise self.exc
             return _FakeResp({
                 "data": {
-                    "unlinked_orders_live": 0,
+                    "unlinked_orders_live": 30,
                     "unlinked_orders_total": 74,
                     "open_identity_conflicts": 2,
                     "pending_reservation_refresh": 0,
@@ -318,7 +318,7 @@ def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, 
     assert http_ok.calls[0][0] == "http://127.0.0.1:8091/internal/v1/events/daily-summary"
     assert http_ok.calls[0][1]["X-Gateway-Token"] == "gw-tok-test"
     assert rep["delivery_summary"]["merged_customers_24h"] == 167
-    assert any("交付业务: 实时未绑买家订单 0 笔" in ln and "24h归并重档 167" in ln for ln in sent_alerts[0]["lines"])
+    assert any("未绑定共 74 笔（按建档时间，接入起点起 30，此前 44）" in ln and "24h归并重档 167" in ln for ln in sent_alerts[0]["lines"])
 
     # 下游不可达时降级不报错
     http_fail = _FakeHttp(exc=RuntimeError("conn refused"))
