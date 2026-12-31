@@ -287,6 +287,7 @@ def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, 
                 "data": {
                     "unlinked_orders_live": 30,
                     "unlinked_orders_total": 74,
+                    "qr_unconfirmed_paid": 25, "qr_unconfirmed_canceled": 9, "unlinked_other": 40,
                     "open_identity_conflicts": 2,
                     "pending_reservation_refresh": 0,
                     "pending_trade_refresh": 1,
@@ -320,6 +321,7 @@ def test_archive_daily_summary_included_and_degrades_gracefully(tmp_path: Path, 
     assert rep["delivery_summary"]["merged_customers_24h"] == 167
     assert any("未绑定共 74 笔（按建档时间，接入起点起 30，此前 44）" in ln and "24h归并重档 167" in ln for ln in sent_alerts[0]["lines"])
 
+    assert any("已支付 25，取消无支付时间 9），其他未绑 40" in line for line in sent_alerts[0]["lines"])
     # 下游不可达时降级不报错
     http_fail = _FakeHttp(exc=RuntimeError("conn refused"))
     rep2 = asyncio.run(

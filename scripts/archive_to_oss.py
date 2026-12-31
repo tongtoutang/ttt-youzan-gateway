@@ -249,6 +249,12 @@ async def run_archive(
                     counts = "未绑订单统计不可用"
                     if isinstance(total, int) and isinstance(live, int) and 0 <= live <= total:
                         counts = f"有买家标识但未绑定共 {total} 笔（按建档时间，接入起点起 {live}，此前 {total-live}）"
+                    if "qr_unconfirmed_paid" in delivery_summary:
+                        counts += (
+                            f" | 其中收款码账号未确认（已支付 {delivery_summary['qr_unconfirmed_paid']}，"
+                            f"取消无支付时间 {delivery_summary['qr_unconfirmed_canceled']}），"
+                            f"其他未绑 {delivery_summary['unlinked_other']}"
+                        )
                     lines.append(
                         f"交付业务（当前存量）: {counts}"
                         f" | 跨业务身份待核 {delivery_summary.get('open_identity_conflicts', 0)} 条"
